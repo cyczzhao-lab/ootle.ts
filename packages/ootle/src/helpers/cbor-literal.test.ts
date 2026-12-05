@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 import { InvalidArgumentError } from "../errors";
-import type { AccessRule } from "@tari-project/ootle-ts-bindings";
+import type { AccessRule, RestrictedAccessRule } from "@tari-project/ootle-ts-bindings";
 import {
   accessRuleLiteral,
   amountLiteral,
@@ -433,6 +433,75 @@ describe("accessRuleLiteral", () => {
       Restricted: { Require: { Require: { ScopedToTemplate: address } } },
     });
     expect(accessRuleLiteral(rule("template_" + hash))).toEqual(accessRuleLiteral(rule(hash)));
+  });
+
+  it("enforces MAX_ACCESS_RULE_NODES (1024) and MAX_DECODE_DEPTH (64)", () => {
+    const req = { Resource: "resource_" + "aa".repeat(32) };
+    // 1 RestrictedAccessRule + 1023 requirements = 1024 nodes (at engine limit).
+    const atNodeLimit: AccessRule = {
+      Restricted: { Require: { AnyOf: Array.from({ length: 1023 }, () => req) } },
+    };
+    expect(() => accessRuleLiteral(atNodeLimit)).not.toThrow();
+
+    // 1 RestrictedAccessRule + 1024 requirements = 1025 nodes (exceeds MAX_ACCESS_RULE_NODES).
+    const overNodeLimit: AccessRule = {
+      Restricted: { Require: { AnyOf: Array.from({ length: 1024 }, () => req) } },
+    };
+    expect(() => accessRuleLiteral(overNodeLimit)).toThrow(InvalidArgumentError);
+
+    const buildNested = (levels: number): AccessRule => {
+      let inner: RestrictedAccessRule = { Require: { Require: req } };
+      for (let i = 0; i < levels; i++) {
+        inner = { AnyOf: [inner] };
+      }
+      return { Restricted: inner };
+    };
+    expect(() => accessRuleLiteral(buildNested(63))).not.toThrow();
+    expect(() => accessRuleLiteral(buildNested(64))).toThrow(InvalidArgumentError);
+  });
+
+  it("treats CallerComponent and DirectCallerTemplate shorthands as their badges in MOfN", () => {
+    const compHex = "11".repeat(32);
+    const tmplHex = "22".repeat(32);
+    const callerCompBadge = {
+      NonFungibleAddress: {
+        resource_address: "resource_01" + "00".repeat(30) + "01",
+        id: { U256: compHex },
+      },
+    };
+    const callerTmplBadge = {
+      NonFungibleAddress: {
+        resource_address: "resource_01" + "00".repeat(30) + "02",
+        id: { U256: tmplHex },
+      },
+    };
+
+    expect(() =>
+      accessRuleLiteral({
+        Restricted: {
+          Require: { MOfN: [2, [{ CallerComponent: `component_${compHex}` }, callerCompBadge]] },
+        },
+      }),
+    ).toThrow(/more than once/);
+
+    expect(() =>
+      accessRuleLiteral({
+        Restricted: {
+          Require: { MOfN: [2, [callerTmplBadge, { DirectCallerTemplate: tmplHex }]] },
+        },
+      }),
+    ).toThrow(/more than once/);
+
+    // CallerComponent and ScopedToComponent remain distinct requirements.
+    expect(() =>
+      accessRuleLiteral({
+        Restricted: {
+          Require: {
+            MOfN: [2, [{ CallerComponent: `component_${compHex}` }, { ScopedToComponent: `component_${compHex}` }]],
+          },
+        },
+      }),
+    ).not.toThrow();
   });
 });
 

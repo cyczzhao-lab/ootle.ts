@@ -40,7 +40,7 @@ export function parseWorkspaceStringKey(key: string): ParsedWorkspaceKey {
     return { name, offset: null };
   }
   const offset = Number.parseInt(parts[1], 10);
-  if (Number.isNaN(offset) || offset < 0 || String(offset) !== parts[1]) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || String(offset) !== parts[1]) {
     throw new InvalidArgumentError(`Invalid workspace key offset: "${parts[1]}"`);
   }
   return { name, offset };

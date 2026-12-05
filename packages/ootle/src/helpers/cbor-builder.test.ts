@@ -85,6 +85,9 @@ describe("CborBuilder.variant", () => {
   it("rejects an invalid variant index", () => {
     expect(() => CborBuilder.variant(-1)).toThrow(InvalidArgumentError);
     expect(() => CborBuilder.variant(0.5)).toThrow(InvalidArgumentError);
+    expect(() => CborBuilder.variant(2 ** 32)).toThrow(InvalidArgumentError);
+    expect(() => CborBuilder.variant(1e20)).toThrow(InvalidArgumentError);
+    expect(CborBuilder.variant(0xffffffff).finish()).toEqual({ Literal: "821affffffff80" });
   });
 });
 
@@ -124,6 +127,12 @@ describe("cborLiteral", () => {
     expect(() => cborLiteral(2 ** 60)).toThrow(/not a safe integer/);
     expect(() => cborLiteral({ Workspace: { id: 0, offset: null } })).toThrow(InvalidArgumentError);
     expect(() => cborLiteral({ name: "x" } as never)).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ Literal: "" })).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ Literal: "abc" })).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ Literal: "zzzz" })).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ toLiteral: () => ({ Workspace: { id: 0, offset: null } }) })).toThrow(
+      InvalidArgumentError,
+    );
   });
 });
 

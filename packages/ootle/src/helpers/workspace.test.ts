@@ -37,4 +37,9 @@ describe("parseWorkspaceStringKey", () => {
     expect(() => parseWorkspaceStringKey("")).toThrow(/Workspace variable name cannot be empty/);
     expect(() => parseWorkspaceStringKey(".0")).toThrow(/Workspace variable name cannot be empty/);
   });
+
+  it("rejects offsets above Number.MAX_SAFE_INTEGER instead of silently losing precision", () => {
+    expect(() => parseWorkspaceStringKey("bucket.9007199254740992")).toThrow(/Invalid workspace key offset/);
+    expect(() => parseWorkspaceStringKey("bucket.9007199254740996")).toThrow(/Invalid workspace key offset/);
+  });
 });

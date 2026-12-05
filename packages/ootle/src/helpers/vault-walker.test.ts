@@ -85,6 +85,15 @@ describe("iterVaultIdsInState", () => {
     expect(Array.from(iterVaultIdsInState(value))).toEqual([]);
   });
 
+  it("ignores 64-char non-hex payloads and normalises uppercase hex for deduplication", () => {
+    const value = [
+      taggedBytes(VAULT_ID_TAG, "zz".repeat(32)),
+      taggedBytes(VAULT_ID_TAG, "AA".repeat(32)),
+      taggedBytes(VAULT_ID_TAG, "aa".repeat(32)),
+    ];
+    expect(Array.from(iterVaultIdsInState(value))).toEqual([`vault_${VAULT_A_HEX}`]);
+  });
+
   it("preserves depth-first order (first-seen wins)", () => {
     // Walking [A, B, A] yields [A, B]; the second A is deduped.
     const value = [

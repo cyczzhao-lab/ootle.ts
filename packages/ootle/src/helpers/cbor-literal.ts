@@ -39,7 +39,14 @@ const PUBLIC_KEY_LEN = 32;
 // `PUBLIC_IDENTITY_RESOURCE_ADDRESS`: a transaction signer holds the badge of this resource
 // whose id is the signer's public key.
 const PUBLIC_IDENTITY_RESOURCE_ADDRESS = "resource_01" + "00".repeat(31);
+// Virtual caller-badge resources (`tari_template_lib_types::constants`).
+const CALLER_COMPONENT_RESOURCE_ADDRESS = "resource_01" + "00".repeat(30) + "01";
+const DIRECT_CALLER_TEMPLATE_RESOURCE_ADDRESS = "resource_01" + "00".repeat(30) + "02";
 const U16_MAX = (1n << 16n) - 1n;
+// Engine decode limits (`tari_template_lib_types::access_rules::MAX_ACCESS_RULE_NODES` and
+// `tari_bor::MAX_DECODE_DEPTH`).
+const MAX_ACCESS_RULE_NODES = 1024;
+const MAX_ACCESS_RULE_DEPTH = 64;
 // CBOR simple value `null`: how `minicbor` writes `Option::None`.
 const CBOR_NULL = 0xf6;
 
@@ -338,18 +345,19 @@ export function publicKeyAccessRule(publicKey: RistrettoPublicKeyBytes | Uint8Ar
  * the bindings and the indexer use. Each enum level is minicbor's
  * `[variant_index, [fields]]` form.
  *
- * A rule the engine refuses to store is rejected here, before the transaction is
- * signed: an empty `AnyOf`/`AllOf`, and an `MOfN` whose count is zero, exceeds its
- * requirements, or lists a requirement twice. One case is left to the engine: a
- * `CallerComponent`/`DirectCallerTemplate` requirement listed beside the badge it
- * stands for.
+ * A rule the engine refuses to store or decode is rejected here, before the transaction
+ * is signed: an empty `AnyOf`/`AllOf`, an `MOfN` whose count is zero, exceeds its
+ * requirements, or lists a requirement twice (including `CallerComponent` /
+ * `DirectCallerTemplate` shorthands paired with the virtual badge they stand for),
+ * a rule exceeding `MAX_ACCESS_RULE_NODES` (1024), or nesting at/above
+ * `MAX_DECODE_DEPTH` (64).
  *
  * @throws {InvalidArgumentError} if the rule holds an unrecognised variant, a
  *   malformed address, an `MOfN` count outside `u16`, or is one the engine rejects.
  */
 export function accessRuleLiteral(rule: AccessRule): InstructionArg {
   const out: number[] = [];
-  appendAccessRule(out, rule);
+  appendAccessRule(out, rule, { numNodes: 0 });
   return literal(out);
 }
 
@@ -362,14 +370,14 @@ export function accessRuleLiteral(rule: AccessRule): InstructionArg {
  * index the struct skips, and leave trailing unset fields out, as the Rust encoder
  * does.
  *
- * @throws {InvalidArgumentError} if an item is not a `Literal` (a workspace or blob
- *   reference cannot be nested inside a value).
+ * @throws {InvalidArgumentError} if an item is not a valid non-empty `Literal` (a workspace
+ *   or blob reference cannot be nested inside a value).
  */
 export function listLiteral(items: InstructionArg[]): InstructionArg {
   const out: number[] = [];
   appendHead(out, MAJOR_ARRAY, BigInt(items.length));
   items.forEach((item, i) => {
-    if (!("Literal" in item)) {
+    if (!isObject(item) || !("Literal" in item) || typeof item.Literal !== "string" || item.Literal.length === 0) {
       throw new InvalidArgumentError(`listLiteral: item ${i} is not a Literal: ${JSON.stringify(item)}`);
     }
     appendBytes(out, fromHexStr(item.Literal));
@@ -381,14 +389,14 @@ export function listLiteral(items: InstructionArg[]): InstructionArg {
  * CBOR-encode already-encoded key/value pairs as one map, in the order given. A Rust
  * `BTreeMap` is written in key order: `CborBuilder.map()` sorts the entries for you.
  *
- * @throws {InvalidArgumentError} if a key or value is not a `Literal`.
+ * @throws {InvalidArgumentError} if a key or value is not a valid non-empty `Literal`.
  */
 export function mapLiteral(entries: [key: InstructionArg, value: InstructionArg][]): InstructionArg {
   const out: number[] = [];
   appendHead(out, MAJOR_MAP, BigInt(entries.length));
   entries.forEach((entry, i) => {
     for (const item of entry) {
-      if (!("Literal" in item)) {
+      if (!isObject(item) || !("Literal" in item) || typeof item.Literal !== "string" || item.Literal.length === 0) {
         throw new InvalidArgumentError(`mapLiteral: entry ${i} holds a non-Literal: ${JSON.stringify(item)}`);
       }
       appendBytes(out, fromHexStr(item.Literal));
@@ -409,16 +417,29 @@ function appendVariant(out: number[], index: number, fields: number): void {
   appendHead(out, MAJOR_ARRAY, BigInt(fields));
 }
 
+interface AccessRuleEncodeState {
+  numNodes: number;
+}
+
+function countAccessRuleNodes(state: AccessRuleEncodeState, added: number): void {
+  state.numNodes += added;
+  if (state.numNodes > MAX_ACCESS_RULE_NODES) {
+    throw new InvalidArgumentError(
+      `accessRuleLiteral: access rules hold more than ${MAX_ACCESS_RULE_NODES} nodes (${state.numNodes})`,
+    );
+  }
+}
+
 // Variant indices below match the `#[n(i)]` attributes of the Rust enums in
 // `tari_template_lib_types::access_rules`.
-function appendAccessRule(out: number[], rule: AccessRule): void {
+function appendAccessRule(out: number[], rule: AccessRule, state: AccessRuleEncodeState): void {
   if (rule === "AllowAll") {
     appendVariant(out, 0, 0);
   } else if (rule === "DenyAll") {
     appendVariant(out, 1, 0);
   } else if (isObject(rule) && "Restricted" in rule) {
     appendVariant(out, 2, 1);
-    appendRestrictedAccessRule(out, rule.Restricted);
+    appendRestrictedAccessRule(out, rule.Restricted, 0, state);
   } else {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised AccessRule: ${JSON.stringify(rule)}`);
   }
@@ -435,34 +456,47 @@ function assertNotEmpty(items: unknown[], kind: string): void {
   }
 }
 
-function appendRestrictedAccessRule(out: number[], rule: RestrictedAccessRule): void {
+function appendRestrictedAccessRule(
+  out: number[],
+  rule: RestrictedAccessRule,
+  depth: number,
+  state: AccessRuleEncodeState,
+): void {
+  if (depth >= MAX_ACCESS_RULE_DEPTH) {
+    throw new InvalidArgumentError(
+      `accessRuleLiteral: RestrictedAccessRule nesting exceeds the maximum decode depth of ${MAX_ACCESS_RULE_DEPTH}`,
+    );
+  }
   if (!isObject(rule)) {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RestrictedAccessRule: ${JSON.stringify(rule)}`);
   }
+  countAccessRuleNodes(state, 1);
   if ("Require" in rule) {
     appendVariant(out, 0, 1);
-    appendRequireRule(out, rule.Require);
+    appendRequireRule(out, rule.Require, state);
   } else if ("AnyOf" in rule || "AllOf" in rule) {
     const rules = "AnyOf" in rule ? rule.AnyOf : rule.AllOf;
     assertNotEmpty(rules, "AnyOf" in rule ? "AnyOf" : "AllOf");
     appendVariant(out, "AnyOf" in rule ? 1 : 2, 1);
     appendHead(out, MAJOR_ARRAY, BigInt(rules.length));
-    rules.forEach((inner) => appendRestrictedAccessRule(out, inner));
+    rules.forEach((inner) => appendRestrictedAccessRule(out, inner, depth + 1, state));
   } else {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RestrictedAccessRule: ${JSON.stringify(rule)}`);
   }
 }
 
-function appendRequireRule(out: number[], rule: RequireRule): void {
+function appendRequireRule(out: number[], rule: RequireRule, state: AccessRuleEncodeState): void {
   if (!isObject(rule)) {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RequireRule: ${JSON.stringify(rule)}`);
   }
   if ("Require" in rule) {
+    countAccessRuleNodes(state, 1);
     appendVariant(out, 0, 1);
     appendRuleRequirement(out, rule.Require);
   } else if ("AnyOf" in rule || "AllOf" in rule) {
     const requirements = "AnyOf" in rule ? rule.AnyOf : rule.AllOf;
     assertNotEmpty(requirements, "AnyOf" in rule ? "AnyOf" : "AllOf");
+    countAccessRuleNodes(state, requirements.length);
     appendVariant(out, "AnyOf" in rule ? 1 : 2, 1);
     appendRuleRequirements(out, requirements);
   } else if ("MOfN" in rule) {
@@ -478,6 +512,7 @@ function appendRequireRule(out: number[], rule: RequireRule): void {
         `accessRuleLiteral: MOfN count ${m} must be between 1 and its ${requirements?.length ?? 0} requirement(s)`,
       );
     }
+    countAccessRuleNodes(state, requirements.length);
     appendRuleRequirements(out, requirements, true);
   } else {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RequireRule: ${JSON.stringify(rule)}`);
@@ -486,21 +521,53 @@ function appendRequireRule(out: number[], rule: RequireRule): void {
 
 function appendRuleRequirements(out: number[], requirements: RuleRequirement[], distinct = false): void {
   appendHead(out, MAJOR_ARRAY, BigInt(requirements.length));
-  // Two requirements are the same when they encode to the same bytes.
+  // Two requirements are the same when they are satisfied by the same authorization scope
+  // (including `CallerComponent` / `DirectCallerTemplate` shorthands and their virtual badges).
   const seen = new Set<string>();
   for (const requirement of requirements) {
     const encoded: number[] = [];
     appendRuleRequirement(encoded, requirement);
-    const key = toHexStr(Uint8Array.from(encoded));
+    const key = distinct ? canonicalRequirementScopeKey(requirement, encoded) : "";
     // The engine's `InvalidAccessRule::DuplicateRequirement`.
     if (distinct && seen.has(key)) {
       throw new InvalidArgumentError(
         `accessRuleLiteral: MOfN lists a requirement more than once: ${JSON.stringify(requirement)}`,
       );
     }
-    seen.add(key);
+    if (distinct) {
+      seen.add(key);
+    }
     appendBytes(out, encoded);
   }
+}
+
+function canonicalRequirementScopeKey(requirement: RuleRequirement, encoded: number[]): string {
+  if ("CallerComponent" in requirement) {
+    const badgeEncoded: number[] = [];
+    appendRuleRequirement(badgeEncoded, {
+      NonFungibleAddress: {
+        resource_address: CALLER_COMPONENT_RESOURCE_ADDRESS,
+        id: { U256: toHexStr(objectKeyBytes(requirement.CallerComponent, "component_")) },
+      },
+    });
+    return toHexStr(Uint8Array.from(badgeEncoded));
+  }
+  if ("DirectCallerTemplate" in requirement) {
+    const badgeEncoded: number[] = [];
+    appendRuleRequirement(badgeEncoded, {
+      NonFungibleAddress: {
+        resource_address: DIRECT_CALLER_TEMPLATE_RESOURCE_ADDRESS,
+        id: { U256: toHexStr(objectKeyBytes(requirement.DirectCallerTemplate, "template_")) },
+      },
+    });
+    return toHexStr(Uint8Array.from(badgeEncoded));
+  }
+  return toHexStr(Uint8Array.from(encoded));
+}
+
+/** Validate and normalise a `TemplateAddress` (`template_<hex>` or 64-char hex) to lowercase 64-char hex. */
+export function normalizeTemplateHash(address: string): string {
+  return toHexStr(objectKeyBytes(address, "template_"));
 }
 
 function appendRuleRequirement(out: number[], requirement: RuleRequirement): void {

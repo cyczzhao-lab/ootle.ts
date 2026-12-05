@@ -87,18 +87,31 @@ export function cborLiteral(value: CborValue): InstructionArg {
         return bytesLiteral(value);
       }
       if ("toLiteral" in value && typeof value.toLiteral === "function") {
-        return value.toLiteral();
+        return validateLiteralArg(value.toLiteral(), "cborLiteral");
       }
       if ("Literal" in value) {
-        return value;
+        return validateLiteralArg(value, "cborLiteral");
       }
   }
   throw new InvalidArgumentError(`cborLiteral: cannot encode ${JSON.stringify(value)}`);
 }
 
+function validateLiteralArg(arg: unknown, caller: string): InstructionArg {
+  if (typeof arg !== "object" || arg === null || !("Literal" in arg) || typeof arg.Literal !== "string") {
+    throw new InvalidArgumentError(`${caller}: expected a Literal InstructionArg, got ${JSON.stringify(arg)}`);
+  }
+  if (arg.Literal.length === 0) {
+    throw new InvalidArgumentError(`${caller}: Literal hex payload cannot be empty`);
+  }
+  fromHexStr(arg.Literal);
+  return { Literal: arg.Literal };
+}
+
 // A field index is a `#[n(i)]` attribute. The bound only stops a mistyped index from
 // allocating a huge array of nulls.
 const MAX_FIELD_INDEX = 255;
+// minicbor enum variant discriminants (`#[n(i)]`) are u32.
+const MAX_VARIANT_INDEX = 0xffffffff;
 
 /** Fields placed by index: unset indices below the highest one are null. */
 class IndexedFields {
@@ -257,8 +270,10 @@ export class CborVariantBuilder implements CborEncodable {
   private readonly fields = new IndexedFields();
 
   public constructor(private readonly index: number) {
-    if (!Number.isInteger(index) || index < 0) {
-      throw new InvalidArgumentError(`CborVariantBuilder: variant index must be a non-negative integer, got ${index}`);
+    if (!Number.isInteger(index) || index < 0 || index > MAX_VARIANT_INDEX) {
+      throw new InvalidArgumentError(
+        `CborVariantBuilder: variant index must be an integer from 0 to ${MAX_VARIANT_INDEX}, got ${index}`,
+      );
     }
   }
 

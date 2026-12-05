@@ -14,9 +14,7 @@ import type {
 } from "@tari-project/ootle-ts-bindings";
 import { InvalidArgumentError } from "../errors";
 import type { CborEncodable } from "./cbor-builder";
-import { accessRuleLiteral, publicKeyRequirement } from "./cbor-literal";
-
-const templateHash = (address: PublishedTemplateAddress | string): string => address.replace(/^template_/, "");
+import { accessRuleLiteral, normalizeTemplateHash, publicKeyRequirement } from "./cbor-literal";
 
 /** The conditions an access rule can require. Combine them with {@link AccessRuleBuilder}. */
 export const requirement = {
@@ -25,18 +23,20 @@ export const requirement = {
   /** A proof of any amount of `resource`. */
   resource: (resource: ResourceAddress): RuleRequirement => ({ Resource: resource }),
   /** A proof of one non-fungible token. */
-  nonFungible: (address: NonFungibleAddress): RuleRequirement => ({ NonFungibleAddress: address }),
+  nonFungible: (address: NonFungibleAddress): RuleRequirement => ({
+    NonFungibleAddress: { resource_address: address.resource_address, id: { ...address.id } },
+  }),
   /** Running inside `component`. */
   scopedToComponent: (component: ComponentAddress): RuleRequirement => ({ ScopedToComponent: component }),
   /** Running inside `template`. */
   scopedToTemplate: (template: PublishedTemplateAddress | string): RuleRequirement => ({
-    ScopedToTemplate: templateHash(template),
+    ScopedToTemplate: normalizeTemplateHash(template),
   }),
   /** Called by `component`. */
   callerComponent: (component: ComponentAddress): RuleRequirement => ({ CallerComponent: component }),
   /** Called directly by a component or function of `template`. */
   directCallerTemplate: (template: PublishedTemplateAddress | string): RuleRequirement => ({
-    DirectCallerTemplate: templateHash(template),
+    DirectCallerTemplate: normalizeTemplateHash(template),
   }),
 } as const;
 
@@ -69,12 +69,12 @@ export class AccessRuleBuilder implements CborEncodable {
 
   /** Continues from an existing rule, e.g. one read from a component. */
   public static from(rule: AccessRule): AccessRuleBuilder {
-    return new AccessRuleBuilder(rule);
+    return new AccessRuleBuilder(structuredClone(rule));
   }
 
   /** A single requirement. */
   public static require(rule: RuleRequirement): AccessRuleBuilder {
-    return new AccessRuleBuilder({ Restricted: { Require: { Require: rule } } });
+    return new AccessRuleBuilder({ Restricted: { Require: { Require: structuredClone(rule) } } });
   }
 
   /** Signed by `publicKey`. Shorthand for `require(requirement.publicKey(publicKey))`. */
@@ -99,25 +99,29 @@ export class AccessRuleBuilder implements CborEncodable {
 
   /** At least `m` of `requirements`, which must be distinct. */
   public static mOfN(m: number, ...requirements: RuleRequirement[]): AccessRuleBuilder {
-    return new AccessRuleBuilder({ Restricted: { Require: { MOfN: [m, requirements] } } });
+    return new AccessRuleBuilder({ Restricted: { Require: { MOfN: [m, structuredClone(requirements)] } } });
   }
 
   /** This rule or `other`. `allowAll` wins and `denyAll` yields to the other side, as in Rust. */
   public or(other: AccessRuleBuilder | RuleRequirement): AccessRuleBuilder {
     const [a, b] = [this.rule, AccessRuleBuilder.lift(other).rule];
     if (a === "AllowAll" || b === "AllowAll") return AccessRuleBuilder.allowAll();
-    if (a === "DenyAll") return new AccessRuleBuilder(b);
-    if (b === "DenyAll") return new AccessRuleBuilder(a);
-    return new AccessRuleBuilder({ Restricted: { AnyOf: [a.Restricted, b.Restricted] } });
+    if (a === "DenyAll") return new AccessRuleBuilder(structuredClone(b));
+    if (b === "DenyAll") return new AccessRuleBuilder(structuredClone(a));
+    return new AccessRuleBuilder({
+      Restricted: { AnyOf: [structuredClone(a.Restricted), structuredClone(b.Restricted)] },
+    });
   }
 
   /** This rule and `other`. `denyAll` wins and `allowAll` yields to the other side, as in Rust. */
   public and(other: AccessRuleBuilder | RuleRequirement): AccessRuleBuilder {
     const [a, b] = [this.rule, AccessRuleBuilder.lift(other).rule];
     if (a === "DenyAll" || b === "DenyAll") return AccessRuleBuilder.denyAll();
-    if (a === "AllowAll") return new AccessRuleBuilder(b);
-    if (b === "AllowAll") return new AccessRuleBuilder(a);
-    return new AccessRuleBuilder({ Restricted: { AllOf: [a.Restricted, b.Restricted] } });
+    if (a === "AllowAll") return new AccessRuleBuilder(structuredClone(b));
+    if (b === "AllowAll") return new AccessRuleBuilder(structuredClone(a));
+    return new AccessRuleBuilder({
+      Restricted: { AllOf: [structuredClone(a.Restricted), structuredClone(b.Restricted)] },
+    });
   }
 
   /**
@@ -128,7 +132,7 @@ export class AccessRuleBuilder implements CborEncodable {
    */
   public build(): AccessRule {
     accessRuleLiteral(this.rule);
-    return this.rule;
+    return structuredClone(this.rule);
   }
 
   /**
@@ -151,7 +155,7 @@ export class AccessRuleBuilder implements CborEncodable {
       if (typeof inner === "string") {
         throw new InvalidArgumentError(`AccessRuleBuilder: ${inner} cannot be nested inside ${kind}; use or()/and()`);
       }
-      return inner.Restricted;
+      return structuredClone(inner.Restricted);
     });
     return new AccessRuleBuilder({ Restricted: kind === "AnyOf" ? { AnyOf: nested } : { AllOf: nested } });
   }

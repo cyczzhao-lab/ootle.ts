@@ -124,4 +124,40 @@ describe("ExternalKeySigner (WASM)", () => {
       toHexStr(key.publicKey),
     ]);
   });
+
+  it("fails fast without invoking the external sign callback when the signer is not in authorizers", async () => {
+    const key = vaultKey();
+    const otherKey = vaultKey();
+    let signCalls = 0;
+    const signer = new ExternalKeySigner({
+      publicKey: key.publicKey,
+      viewPublicKey: generateKeypair().public_key,
+      network: TEST_NETWORK,
+      sign: async (message) => {
+        signCalls++;
+        return vault(key.secretKey)(message);
+      },
+    });
+
+    await expect(
+      signer.signTransaction(trivialUnsignedTx(), generateKeypair().public_key, [otherKey.publicKey]),
+    ).rejects.toThrow(SignerError);
+    expect(signCalls).toBe(0);
+  });
+
+  it("wraps invalid compressed Ristretto keys at construction and signing time in SignerError", async () => {
+    const invalidPoint = new Uint8Array(32).fill(0xff);
+    expect(
+      () =>
+        new ExternalKeySigner({
+          publicKey: invalidPoint,
+          viewPublicKey: generateKeypair().public_key,
+          network: TEST_NETWORK,
+          sign: async () => new Uint8Array(64),
+        }),
+    ).toThrow(SignerError);
+
+    const { signer, publicKey } = externalSigner();
+    await expect(signer.signTransaction(trivialUnsignedTx(), invalidPoint, [publicKey])).rejects.toThrow(SignerError);
+  });
 });

@@ -33,6 +33,15 @@ describe("requirement", () => {
     expect(requirement.scopedToTemplate("template_" + hash)).toEqual({ ScopedToTemplate: hash });
     expect(requirement.directCallerTemplate(hash)).toEqual({ DirectCallerTemplate: hash });
   });
+
+  it("validates and normalises template addresses in requirement helpers", () => {
+    const upper = "AB".repeat(32);
+    const lower = "ab".repeat(32);
+    expect(requirement.scopedToTemplate("template_" + upper)).toEqual({ ScopedToTemplate: lower });
+    expect(requirement.directCallerTemplate(upper)).toEqual({ DirectCallerTemplate: lower });
+    expect(() => requirement.scopedToTemplate("component_" + lower)).toThrow(InvalidArgumentError);
+    expect(() => requirement.directCallerTemplate("abcd")).toThrow(InvalidArgumentError);
+  });
 });
 
 describe("AccessRuleBuilder", () => {
@@ -110,6 +119,17 @@ describe("AccessRuleBuilder", () => {
   it("continues from an existing rule", () => {
     const existing = publicKeyAccessRule(key("aa"));
     expect(AccessRuleBuilder.from(existing).build()).toEqual(existing);
+  });
+
+  it("isolates internal builder state from caller mutations before and after build()", () => {
+    const input = AccessRuleBuilder.mOfN(1, requirement.publicKey(key("aa")), requirement.publicKey(key("bb"))).build();
+    const builder = AccessRuleBuilder.from(input);
+    (input as { Restricted: { Require: { MOfN: [number, unknown[]] } } }).Restricted.Require.MOfN[0] = 0;
+    const built = builder.build();
+    expect((built as { Restricted: { Require: { MOfN: [number, unknown[]] } } }).Restricted.Require.MOfN[0]).toBe(1);
+
+    (built as { Restricted: { Require: { MOfN: [number, unknown[]] } } }).Restricted.Require.MOfN[0] = 99;
+    expect(() => builder.toLiteral()).not.toThrow();
   });
 
   it("rejects a rule the engine refuses to store, in build and in toLiteral", () => {
